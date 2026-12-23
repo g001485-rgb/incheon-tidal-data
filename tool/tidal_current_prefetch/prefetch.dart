@@ -121,7 +121,7 @@ Future<List<PrefetchPoint>> _fetchTile(
   throw StateError(text);
 }
 
-/// 서버가 이 타일 요청을 받아들이지 않았다(모델 범위 밖 등) — 다른 타일이 멀쩡하면 이 타일만 비운다.
+/// 서버가 이 타일 요청을 받아들이지 않았다(모델 범위 밖, 잠깐의 점검 안내 등) — 다시 받아도 그러면 이 장면에서만 비운다.
 class _TileRejected implements Exception {
   final String message;
   const _TileRejected(this.message);
@@ -232,23 +232,34 @@ Future<void> main(List<String> args) async {
     try {
       final todo = fine.where((f) => !empties.contains(f.shortId)).toList();
       final rejected = <String>[];
-      await _pool<PrefetchTile>(todo, concurrency, (f) async {
+      final refused = <PrefetchTile>[];
+      Future<void> one(PrefetchTile f) async {
         try {
           final pts = await _fetchTile(f, t, budget);
           byTile[f.shortId] = pts;
           all.addAll(pts);
           if (pts.isEmpty) newEmpty.add(f.shortId);
         } on _TileRejected catch (r) {
-          // 서버가 받아주지 않는 타일(모델 범위 가장자리 등) — 빈 타일로 두고 다음부터 건너뛴다
+          // 서버가 받아주지 않는 타일 — 이 장면에서만 빈 타일로 둔다. 잠깐의 점검 안내일 수 있어 빈 타일 목록(7일 동안
+          // 안 부름)에는 넣지 않는다. 육지·가장자리의 '자료 없음'은 오류가 아니라 빈 답으로 와 위에서 기억한다(TL15-1)
           byTile[f.shortId] = const [];
-          newEmpty.add(f.shortId);
+          refused.add(f);
           rejected.add(r.message);
           // 처음부터 많이 거절되면 인증키·한도 문제 — 호출을 더 낭비하지 않고 바로 멈춘다
           if (rejected.length > 30) {
             throw StateError('거절된 타일이 너무 많다: ${rejected.first}');
           }
         }
-      });
+      }
+
+      await _pool<PrefetchTile>(todo, concurrency, one);
+      // 거절된 타일은 장면의 나머지를 다 받은 뒤 한 번 더 받는다(TL15-1)
+      if (refused.isNotEmpty) {
+        final again = List.of(refused);
+        refused.clear();
+        rejected.clear();
+        await _pool<PrefetchTile>(again, concurrency, one);
+      }
       if (rejected.isNotEmpty) {
         stdout.writeln(
           '서버가 받아주지 않은 타일 ${rejected.length}개 — '
